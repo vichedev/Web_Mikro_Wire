@@ -1,0 +1,4 @@
+# Finales de línea LF en el repositorio (nginx, Dockerfile y scripts)
+* text=auto eol=lf
+*.webp binary
+*.png binary

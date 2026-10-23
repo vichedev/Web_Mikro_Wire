@@ -1,0 +1,25 @@
+services:
+  mikrowire:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mikrowire:latest
+    container_name: mikrowire
+    ports:
+      - "8391:8080"
+    restart: unless-stopped
+    # Endurecimiento: sin privilegios extra y sistema de archivos de solo
+    # lectura (nginx solo escribe en /tmp).
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - mikrowire-net
+
+networks:
+  mikrowire-net:
+    driver: bridge
