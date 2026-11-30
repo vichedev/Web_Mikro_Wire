@@ -19,10 +19,10 @@ import {
   peersOf,
   relaysSpokes,
   remoteLansOf,
-  roleOf,
   transitNetOf,
   tunnelCidrOf,
 } from "./site";
+import { ROLE_LABEL, connectionRole } from "./tunnel";
 
 const tagOf = (iface) => `s2s:${iface}`;
 const comment = (iface, desc) => `comment="${tagOf(iface)} ${desc}"`;
@@ -82,17 +82,6 @@ function buildChecks(link, site) {
   return lines;
 }
 
-// Solo comprueba: no cambia nada. Para ejecutar antes de instalar.
-export function buildCheckScript(link, site) {
-  return [
-    `# Comprobacion previa de ${site.name}: SOLO LEE, no cambia nada en el router`,
-    `{`,
-    ...buildChecks(link, site),
-    `:if ($problems > 0) do={:put ("Hay " . $problems . " conflicto(s). Corrigelos en la app antes de instalar.")} else={:put "OK: sin conflictos, puedes instalar."}`,
-    `}`,
-  ].join("\n");
-}
-
 export function buildInstallScript(link, site) {
   const iface = ifaceOf(link);
   const peers = peersOf(link, site);
@@ -104,7 +93,7 @@ export function buildInstallScript(link, site) {
   const q = `"${iface}"`;
 
   const lines = [
-    `# ${tagOf(iface)} | ${site.name} (${roleOf(link, site)}) | WireGuard sitio a sitio, RouterOS v7`,
+    `# ${tagOf(iface)} | ${site.name} (${ROLE_LABEL[connectionRole(link, site)]}) | WireGuard sitio a sitio, RouterOS v7`,
     `# 1. Interfaz WireGuard y su IP en el tunel`,
     `/interface/wireguard/add name=${q} listen-port=${site.port} mtu=${link.mtu} private-key="${site.privateKey}" ${comment(iface, site.name)}`,
     `/ip/address/add address=${tunnelCidrOf(link, site)} interface=${q} ${comment(iface, "tunel")}`,
@@ -118,7 +107,7 @@ export function buildInstallScript(link, site) {
       : "";
     const keepalive = p.keepalive ? " persistent-keepalive=25s" : "";
     lines.push(
-      `/interface/wireguard/peers/add interface=${q} public-key="${p.remote.publicKey}"${psk} allowed-address=${p.allowed.join(",")}${endpoint}${keepalive} ${comment(iface, `peer ${p.remote.name}`)}`
+      `/interface/wireguard/peers/add interface=${q} name="to-${p.remote.name}" public-key="${p.remote.publicKey}"${psk} allowed-address=${p.allowed.join(",")}${endpoint}${keepalive} ${comment(iface, `peer ${p.remote.name}`)}`
     );
   });
 
@@ -228,20 +217,6 @@ export function buildUninstallScript(link) {
     `/ip/address/remove ${match}`,
     `/interface/wireguard/peers/remove [find where interface="${iface}"]`,
     `/interface/wireguard/remove [find where name="${iface}"]`,
-  ].join("\n");
-}
-
-// Comandos para comprobar que el enlace levantó.
-export function buildVerifyScript(link, site) {
-  const iface = ifaceOf(link);
-  const peers = peersOf(link, site);
-  return [
-    `# Handshake: "last-handshake" debe ser de hace menos de 2 minutos`,
-    `/interface/wireguard/peers/print detail where interface="${iface}"`,
-    `# Ping a la IP de tunel de cada sede remota`,
-    ...peers.map((p) => `/ping ${p.remote.tunnelIp} count=4`),
-    `# Rutas instaladas (deben estar activas, flag A)`,
-    `/ip/route/print where comment~"^${tagOf(iface)} "`,
   ].join("\n");
 }
 

@@ -1,16 +1,15 @@
-// Modelo del enlace sitio a sitio: N routers MikroTik unidos por WireGuard.
+// Modelo del enlace: N routers MikroTik unidos por WireGuard. Lógica pura.
 //
-// sites[0] es la sede "central" (en punto a punto, el Sitio A). Las demás se
-// conectan a ella. Con 2 sedes es un enlace punto a punto; con más, una
-// estrella (hub-and-spoke) donde la central puede reenviar el tráfico entre
-// sucursales. Todo es lógica pura, sin React.
+// sites[0] es el servidor ("central"): los demás equipos dependen de él. Con 2
+// equipos es un enlace punto a punto; con más, una estrella donde el servidor
+// puede reenviar el tráfico entre los clientes.
 import {
   generateKeyPair,
   generatePresharedKey,
   isValidWgKey,
   randomPort,
 } from "./wireguard";
-import { deriveIfaceName, safeRouterName } from "./names";
+import { safeRouterName } from "./names";
 import {
   cidrsOverlap,
   hostOf,
@@ -22,16 +21,13 @@ import {
   parseCidr,
   splitList,
 } from "./network";
-import { hasScan, parseScan, usedNetworks } from "./scan";
-
-export const TOPO_PTP = "ptp";
-export const TOPO_HUB = "hub";
 
 export const DEFAULT_MTU = "1420";
+export const DEFAULT_IFACE = "wg-s2s";
 
 // Red de tránsito aleatoria en 10.200.0.0 - 10.249.255.0: lejos de los
 // rangos típicos de LAN (192.168.x, 10.0.x, 10.10.x). `avoid` son redes que
-// ya existen (LAN de las sedes y lo leído de los routers).
+// ya existen (las LAN de los equipos).
 export function randomTransit(avoid = []) {
   const b = new Uint8Array(2);
   for (let tries = 0; tries < 500; tries++) {
@@ -42,14 +38,14 @@ export function randomTransit(avoid = []) {
   return `10.${200 + (b[0] % 50)}.${b[1]}.1/24`;
 }
 
-const DEFAULT_NAME = /^(Sitio-[A-Z]|Central|Sucursal-\d+)$/;
-
-export const defaultSiteName = (topology, index) =>
-  topology === TOPO_PTP
-    ? `Sitio-${String.fromCharCode(65 + index)}`
-    : index === 0
-      ? "Central"
-      : `Sucursal-${index}`;
+// Primer "Router-X" que no use ningún equipo.
+function nextSiteName(sites) {
+  const taken = new Set(sites.map((s) => s.name.toLowerCase()));
+  for (let i = 0; ; i++) {
+    const name = `Router-${i < 26 ? String.fromCharCode(65 + i) : i + 1}`;
+    if (!taken.has(name.toLowerCase())) return name;
+  }
+}
 
 export function createSite(seq, name, avoidPorts = []) {
   const keys = generateKeyPair();
@@ -59,29 +55,26 @@ export function createSite(seq, name, avoidPorts = []) {
     name,
     privateKey: keys.privateKey,
     publicKey: keys.publicKey,
-    // PSK del par (central <-> esta sede). En la central no se usa.
+    // Preshared Key del enlace con el servidor (servidor <-> este equipo): la
+    // usan los DOS routers del par. En el servidor no se usa. Se genera sola.
     psk: generatePresharedKey(),
     port: randomPort(avoidPorts),
     // IP pública o dominio (DDNS / mynetname). Vacío = detrás de NAT/CGNAT:
-    // esta sede no recibe conexiones, solo las inicia.
+    // este equipo no recibe conexiones, solo las inicia.
     publicHost: "",
     lans: "",
     wanType: "list",
     wan: "WAN",
     allowMgmt: false,
     tunnelIp: "",
-    // Salida pegada del comando de lectura del router (ver scan.js).
-    scan: "",
   };
 }
 
 export function createLink() {
-  const a = createSite(1, defaultSiteName(TOPO_PTP, 0));
-  const b = createSite(2, defaultSiteName(TOPO_PTP, 1), [a.port]);
+  const a = createSite(1, "Router-A");
+  const b = createSite(2, "Router-B", [a.port]);
   return reconcileTunnelIps({
-    name: "",
-    iface: "",
-    topology: TOPO_PTP,
+    iface: DEFAULT_IFACE,
     transit: randomTransit(),
     mtu: DEFAULT_MTU,
     keepalive: true,
@@ -92,33 +85,18 @@ export function createLink() {
   });
 }
 
-// Al cambiar de topología se renombran solo las sedes con nombre por defecto.
-export function renameDefaults(link, topology) {
-  return {
-    ...link,
-    sites: link.sites.map((s, i) =>
-      DEFAULT_NAME.test(s.name) ? { ...s, name: defaultSiteName(topology, i) } : s
-    ),
-  };
-}
-
 // --- Valores derivados ---
 
-export const ifaceOf = (link) => link.iface || deriveIfaceName(link.name);
+export const ifaceOf = (link) => link.iface || DEFAULT_IFACE;
 export const hubOf = (link) => link.sites[0];
 export const spokesOf = (link) => link.sites.slice(1);
 export const isHubSite = (link, site) => link.sites[0]?.id === site.id;
 export const isReachable = (site) => !!(site.publicHost || "").trim();
+// Con exactamente 2 equipos es punto a punto; con más, estrella.
+export const isPtp = (link) => link.sites.length === 2;
 export const transitNetOf = (link) => networkOf(link.transit);
 export const tunnelCidrOf = (link, site) =>
   `${site.tunnelIp}/${parseCidr(link.transit)?.prefix ?? 32}`;
-
-export const roleOf = (link, site) =>
-  link.topology === TOPO_PTP
-    ? `Sitio ${String.fromCharCode(65 + link.sites.indexOf(site))}`
-    : isHubSite(link, site)
-      ? "Central"
-      : "Sucursal";
 
 // "192.168.10.1/24, 10.5.0.0/16" -> redes normalizadas y tokens inválidos.
 export function parseLans(text) {
@@ -135,9 +113,8 @@ export function parseLans(text) {
 
 export const lansOf = (site) => parseLans(site.lans).valid;
 
-// ¿La central reenvía tráfico entre sucursales?
-export const relaysSpokes = (link) =>
-  link.topology === TOPO_HUB && link.spokeToSpoke && link.sites.length > 2;
+// ¿El servidor reenvía tráfico entre los clientes?
+export const relaysSpokes = (link) => link.spokeToSpoke && link.sites.length > 2;
 
 const peerTo = (link, remote, allowed, routes, psk) => ({
   remote,
@@ -152,14 +129,22 @@ const peerTo = (link, remote, allowed, routes, psk) => ({
 });
 
 // Peers que lleva el router de `site`, con su allowed-address y las LAN
-// remotas que hay que enrutar por el túnel.
+// remotas que hay que enrutar por el túnel. En punto a punto el allowed-address
+// lleva la red del túnel entera (como al hacerlo a mano en Winbox).
 export function peersOf(link, site) {
   const hub = hubOf(link);
   const spokes = spokesOf(link);
+  const ptp = isPtp(link);
 
   if (site.id === hub.id) {
     return spokes.map((s) =>
-      peerTo(link, s, [`${s.tunnelIp}/32`, ...lansOf(s)], lansOf(s), s.psk)
+      peerTo(
+        link,
+        s,
+        [ptp ? transitNetOf(link) : `${s.tunnelIp}/32`, ...lansOf(s)],
+        lansOf(s),
+        s.psk
+      )
     );
   }
 
@@ -168,17 +153,32 @@ export function peersOf(link, site) {
     ? spokes.filter((s) => s.id !== site.id).flatMap(lansOf)
     : [];
   const routes = [...lansOf(hub), ...others];
-  // Con reenvío entre sucursales, toda la red de tránsito va por la central
-  // (para alcanzar también las IPs de túnel de las otras sucursales).
-  const tunnel = relay ? transitNetOf(link) : `${hub.tunnelIp}/32`;
-  return [peerTo(link, hub, [tunnel, ...routes], routes, site.psk)];
+  // La red del túnel siempre va en el Allowed Address del cliente: su único
+  // peer es el servidor, así que no hay conflicto, y alcanza tanto la IP del
+  // servidor como las de los demás clientes (si el servidor las reenvía).
+  return [peerTo(link, hub, [transitNetOf(link), ...routes], routes, site.psk)];
 }
 
 export const remoteLansOf = (link, site) => [
   ...new Set(peersOf(link, site).flatMap((p) => p.routes)),
 ];
 
-// Quién inicia la conexión entre dos sedes, para el mapa.
+// Los routers donde se agregan las IP permitidas (LAN) de `site`, con el
+// Allowed Address completo del peer que las lleva. Sirve para mostrar adónde
+// va lo que se escribe en la ficha de un router.
+export function receiversOf(link, site) {
+  const mine = lansOf(site);
+  if (!mine.length) return [];
+  return link.sites
+    .filter((t) => t.id !== site.id)
+    .map((router) => {
+      const peer = peersOf(link, router).find((p) => p.routes.some((r) => mine.includes(r)));
+      return peer ? { router, allowed: peer.allowed } : null;
+    })
+    .filter(Boolean);
+}
+
+// Quién inicia la conexión entre dos equipos, para el mapa.
 export function linkDirection(a, b) {
   const ra = isReachable(a);
   const rb = isReachable(b);
@@ -190,9 +190,9 @@ export function linkDirection(a, b) {
 
 // --- Altas, bajas y cambios ---
 
-// La central toma la primera IP de la red de tránsito. Las demás sedes
-// conservan su IP si sigue siendo válida (no romper lo ya desplegado) y solo
-// se reasignan las que quedaron fuera o repetidas.
+// El servidor toma la primera IP de la red de tránsito. Los demás conservan su
+// IP si sigue siendo válida (no romper lo ya desplegado) y solo se reasignan
+// los que quedaron fuera o repetidos.
 export function reconcileTunnelIps(link) {
   const c = parseCidr(link.transit);
   if (!c) return link;
@@ -216,14 +216,35 @@ export function addSite(link) {
   const seq = Math.max(link.nextSeq || 1, ...link.sites.map((s) => s.seq + 1));
   const site = createSite(
     seq,
-    defaultSiteName(link.topology, link.sites.length),
+    nextSiteName(link.sites),
     link.sites.map((s) => s.port)
   );
-  return reconcileTunnelIps({ ...link, nextSeq: seq + 1, sites: [...link.sites, site] });
+  let next = reconcileTunnelIps({ ...link, nextSeq: seq + 1, sites: [...link.sites, site] });
+
+  // Si la red del túnel se quedó sin IPs (un /30 solo admite 2 equipos), se
+  // agranda sola conservando la IP del servidor. Así se pueden añadir equipos
+  // sin tocar nada; hay que volver a pegar el script del servidor.
+  const c = parseCidr(next.transit);
+  if (c) {
+    for (let prefix = c.prefix - 1; prefix >= 16 && next.sites.some((s) => !s.tunnelIp); prefix--) {
+      next = reconcileTunnelIps({ ...next, transit: `${c.ip}/${prefix}` });
+    }
+  }
+  return next;
 }
 
-export const removeSite = (link, id) =>
-  reconcileTunnelIps({ ...link, sites: link.sites.filter((s) => s.id !== id) });
+// Siempre quedan al menos 2 routers (un túnel necesita dos extremos). Si se
+// elimina el servidor, pasa a serlo el primero que tenga IP pública (los demás
+// se conectan a él), o si no hay, el siguiente.
+export function removeSite(link, id) {
+  if (link.sites.length <= 2) return link;
+  const rest = link.sites.filter((s) => s.id !== id);
+  if (link.sites[0].id === id) {
+    const i = rest.findIndex(isReachable);
+    if (i > 0) rest.unshift(...rest.splice(i, 1));
+  }
+  return reconcileTunnelIps({ ...link, sites: rest });
+}
 
 export function patchSite(link, id, patch) {
   const next = { ...patch };
@@ -234,7 +255,7 @@ export function patchSite(link, id, patch) {
   };
 }
 
-// Convierte una sucursal en la central (pasa a sites[0]).
+// Convierte un equipo en el servidor (pasa a sites[0]).
 export function makeHub(link, id) {
   const site = link.sites.find((s) => s.id === id);
   if (!site) return link;
@@ -244,88 +265,64 @@ export function makeHub(link, id) {
   });
 }
 
+// Solo el par de llaves del equipo; la PSK de cada enlace se regenera aparte.
 export function regenerateSiteKeys(link, id) {
   const keys = generateKeyPair();
-  return patchSite(link, id, {
-    privateKey: keys.privateKey,
-    publicKey: keys.publicKey,
-    psk: generatePresharedKey(),
-  });
+  return patchSite(link, id, { privateKey: keys.privateKey, publicKey: keys.publicKey });
 }
 
-// --- Lo que ya hay en los routers ---
+// Nueva PSK para el enlace entre el servidor y el cliente `id`.
+export const regeneratePsk = (link, id) => patchSite(link, id, { psk: generatePresharedKey() });
 
-const scanOf = (site) => parseScan(site.scan);
+// Los enlaces del servidor con cada cliente, con la PSK que comparten.
+export const pairsOf = (link) =>
+  spokesOf(link).map((client) => ({ id: client.id, server: hubOf(link), client, psk: client.psk }));
 
-// Todas las redes en uso: LAN declaradas + lo leído de cada router.
-export const knownNetworks = (link) => [
-  ...link.sites.flatMap(lansOf),
-  ...link.sites
-    .filter(hasScan)
-    .flatMap((s) => usedNetworks(scanOf(s), ifaceOf(link)).map((u) => u.network)),
-];
-
-export const freeTransit = (link) => randomTransit(knownNetworks(link));
-
-// Choques entre lo que vamos a crear y lo que ya existe en el router de
-// `site`. Solo se puede saber si se leyó el router.
-export function scanIssues(link, site) {
-  const errors = [];
-  const warnings = [];
-  if (!hasScan(site)) return { errors, warnings };
-
-  const scan = scanOf(site);
-  const iface = ifaceOf(link);
-  const used = usedNetworks(scan, iface);
-  const clash = (net) => used.find((u) => cidrsOverlap(u.network, net));
-  const transit = transitNetOf(link);
-
-  // Si la interfaz existe y ya tiene nuestra IP de túnel, es este mismo enlace
-  // ya instalado (se volvió a leer el router): no es un choque.
-  const ours = scan.addresses.some(
-    (a) => a.iface === iface && hostOf(a.address) === site.tunnelIp
-  );
-  if (!ours && scan.interfaces.some((n) => n.toLowerCase() === iface.toLowerCase()))
-    errors.push(`Ya existe una interfaz llamada "${iface}" en este router. Cambia el nombre de la interfaz (pestaña Túnel).`);
-  if (scan.wireguard.some((w) => w.name !== iface && String(w.port) === String(site.port)))
-    errors.push(`El puerto ${site.port} ya lo usa otra WireGuard de este router. Genera otro con el dado.`);
-
-  const t = transit && clash(transit);
-  if (t)
-    errors.push(`La red de tránsito ${transit} choca con ${t.network} (${t.where}). Pulsa "Buscar red libre" en la pestaña Túnel.`);
-
-  for (const lan of remoteLansOf(link, site)) {
-    const c = clash(lan);
-    if (c && !lansOf(site).some((own) => cidrsOverlap(own, lan)))
-      errors.push(`Este router ya tiene ${c.network} (${c.where}), que choca con la LAN remota ${lan}. Las LAN de las sedes deben ser distintas.`);
-  }
-
-  for (const lan of lansOf(site)) {
-    if (!scan.addresses.some((a) => cidrsOverlap(a.network, lan)))
-      warnings.push(`La LAN ${lan} no aparece entre las IPs de este router. ¿Seguro que es la red de esta sede?`);
-  }
-
-  if (site.wanType === "interface" && isReachable(site) && scan.interfaces.length &&
-      !scan.interfaces.includes((site.wan || "").trim()))
-    errors.push(`La interfaz WAN "${site.wan}" no existe en este router.`);
-
-  return { errors, warnings };
+// Cuántos equipos caben en la red del túnel (sin red ni broadcast).
+export function capacityOf(link) {
+  const c = parseCidr(link.transit);
+  if (!c) return 0;
+  if (c.prefix === 32) return 0;
+  if (c.prefix === 31) return 2;
+  return 2 ** (32 - c.prefix) - 2;
 }
+
+export const freeTransit = (link) => randomTransit(link.sites.flatMap(lansOf));
 
 // --- Validación ---
 
-// Problemas de una sede, por campo, para marcar el input exacto.
+// Primera 192.168.X.0/24 que no usa ningún equipo (para sugerir al renumerar).
+export function suggestLan(link) {
+  const used = link.sites.flatMap(lansOf);
+  for (let x = 10; x < 255; x++) {
+    const net = `192.168.${x}.0/24`;
+    if (!used.some((u) => cidrsOverlap(u, net))) return net;
+  }
+  return "192.168.50.0/24";
+}
+
+// Problema de UNA red de `site` (para marcar su chip en rojo), o "".
+export function lanChipIssue(link, site, net) {
+  const c = parseCidr(net);
+  if (!c) return "No es una red válida.";
+  if (c.prefix < 8) return "Demasiado grande: indica solo las redes locales de este router.";
+  const transit = transitNetOf(link);
+  if (transit && cidrsOverlap(net, transit)) return `Choca con la red del túnel ${transit}.`;
+  const other = link.sites.find((s) => s.id !== site.id && lansOf(s).some((l) => cidrsOverlap(l, net)));
+  return other ? `Choca con las IP permitidas de ${other.name}.` : "";
+}
+
+// Problemas de un equipo, por campo, para marcar el input exacto.
 export function siteFieldIssues(link, site) {
   const others = link.sites.filter((s) => s.id !== site.id);
 
   let name = "";
   if (!site.name) name = "Falta el nombre.";
   else if (others.some((s) => s.name.toLowerCase() === site.name.toLowerCase()))
-    name = `Hay otra sede llamada "${site.name}".`;
+    name = `Hay otro equipo llamado "${site.name}".`;
 
   let publicHost = "";
-  const host = (site.publicHost || "").trim();
-  if (/\s/.test(host)) publicHost = "No puede tener espacios.";
+  if (/\s/.test((site.publicHost || "").trim())) publicHost = "No puede tener espacios.";
 
   let port = "";
   const p = +site.port;
@@ -340,11 +337,11 @@ export function siteFieldIssues(link, site) {
   else {
     for (const lan of valid) {
       if (parseCidr(lan).prefix < 8) {
-        lans = `${lan} es demasiado grande. Indica solo las redes locales de esta sede.`;
+        lans = `${lan} es demasiado grande. Indica solo las redes locales de este equipo.`;
         break;
       }
       if (transit && cidrsOverlap(lan, transit)) {
-        lans = `${lan} se solapa con la red de tránsito ${transit}.`;
+        lans = `${lan} se solapa con la red del túnel ${transit}.`;
         break;
       }
       const clash = others
@@ -353,7 +350,7 @@ export function siteFieldIssues(link, site) {
       if (clash) {
         lans =
           lan === clash.o
-            ? `${lan} también está en ${clash.s.name}. Las dos LAN deben ser distintas: renumera una (p. ej. ${suggestLan(link)}).`
+            ? `${lan} también está en ${clash.s.name}. Las LAN deben ser distintas: renumera una (p. ej. ${suggestLan(link)}).`
             : `${lan} se solapa con ${clash.o} de ${clash.s.name}.`;
         break;
       }
@@ -370,61 +367,62 @@ export function siteFieldIssues(link, site) {
   return { name, publicHost, port, lans, wan, keys };
 }
 
-// Primera 192.168.X.0/24 que no usa ninguna sede (para sugerir al renumerar).
-function suggestLan(link) {
-  const used = link.sites.flatMap(lansOf);
-  for (let x = 10; x < 255; x++) {
-    const net = `192.168.${x}.0/24`;
-    if (!used.some((u) => cidrsOverlap(u, net))) return net;
-  }
-  return "192.168.50.0/24";
-}
+export const siteIssues = (link, site) =>
+  Object.values(siteFieldIssues(link, site)).filter(Boolean);
 
-export const siteIssues = (link, site) => [
-  ...Object.values(siteFieldIssues(link, site)).filter(Boolean),
-  ...scanIssues(link, site).errors,
-];
-
-// Informe global: `errors` bloquean los scripts; `warnings` son avisos.
+// Informe global. `errors` bloquean los scripts; `warnings` son avisos. Los
+// errores se reparten por paso del asistente (túnel, routers, llaves) para
+// saber hasta dónde se puede avanzar.
 export function validateLink(link) {
-  const errors = [];
+  const tunnelErrors = [];
+  const deviceErrors = [];
+  const keyErrors = [];
   const warnings = [];
   const { sites } = link;
   const hub = hubOf(link);
   const spokes = spokesOf(link);
 
-  if (!ifaceOf(link)) errors.push("Falta el nombre de la interfaz WireGuard.");
+  if (!ifaceOf(link)) tunnelErrors.push("Falta el nombre de la interfaz WireGuard.");
   if (!isValidCidr(link.transit))
-    errors.push("La red de tránsito no es un CIDR válido. Ej: 10.250.0.1/24.");
+    tunnelErrors.push("La red del túnel no es un CIDR válido. Ej: 10.250.0.1/24.");
   const mtu = +link.mtu;
   if (!Number.isInteger(mtu) || mtu < 1280 || mtu > 1500)
-    errors.push("El MTU debe estar entre 1280 y 1500 (1420 es lo habitual).");
-
-  if (link.topology === TOPO_PTP && sites.length !== 2)
-    errors.push("Un enlace punto a punto tiene exactamente 2 sedes.");
-  if (sites.length < 2) errors.push("Añade al menos 2 sedes.");
+    tunnelErrors.push("El MTU debe estar entre 1280 y 1500 (1420 es lo habitual).");
+  if (sites.length < 2) deviceErrors.push("Añade al menos 2 routers.");
 
   sites.forEach((site) => {
-    siteIssues(link, site).forEach((issue) =>
-      errors.push(`${site.name || "Sede sin nombre"}: ${issue}`)
-    );
+    const who = site.name || "Router sin nombre";
+    const { keys, ...fields } = siteFieldIssues(link, site);
+    Object.values(fields)
+      .filter(Boolean)
+      .forEach((issue) => deviceErrors.push(`${who}: ${issue}`));
     if (isValidCidr(link.transit) && !site.tunnelIp)
-      errors.push(
-        `${site.name}: no quedan IPs libres en la red de tránsito. Usa una red más grande.`
+      tunnelErrors.push(
+        `${who}: no quedan IPs libres en la red del túnel. Usa una red más grande.`
       );
+    if (keys) keyErrors.push(`${who}: ${keys}`);
   });
 
-  // Alcanzabilidad: en cada par central <-> sede, al menos uno debe poder
+  // Cada enlace servidor <-> cliente comparte una PSK: debe existir y ser válida.
+  if (link.usePsk)
+    pairsOf(link).forEach(({ client, server }) => {
+      if (!isValidWgKey(client.psk))
+        keyErrors.push(
+          `La Preshared Key entre ${server.name} y ${client.name} no es válida. Regenérala.`
+        );
+    });
+
+  // Alcanzabilidad: en cada par servidor <-> cliente, al menos uno debe poder
   // recibir conexiones.
-  if (hub && link.topology === TOPO_HUB && spokes.length > 1 && !isReachable(hub)) {
-    errors.push(
-      `${hub.name} (central) necesita IP pública o dominio: todas las sucursales se conectan a ella.`
+  if (hub && sites.length > 2 && !isReachable(hub)) {
+    deviceErrors.push(
+      `${hub.name} (servidor) necesita IP pública o dominio: todos los demás se conectan a él.`
     );
   } else if (hub) {
     spokes
       .filter((s) => !isReachable(s) && !isReachable(hub))
       .forEach((s) =>
-        errors.push(
+        deviceErrors.push(
           `Ni ${hub.name} ni ${s.name} tienen IP pública o dominio. Al menos uno debe ser alcanzable desde Internet (IP pública, DDNS o port-forward en el módem).`
         )
       );
@@ -438,7 +436,7 @@ export function validateLink(link) {
       );
     if (isPrivateIp(host))
       warnings.push(
-        `${site.name}: ${host} es una IP privada, no es alcanzable desde Internet. Si el router está detrás de un módem, configura el port-forward UDP ${site.port} y pon aquí la IP pública del módem.`
+        `${site.name}: ${host} es una IP privada, no es alcanzable desde Internet. Si el router está detrás de un módem, haz port-forward UDP ${site.port} y pon aquí la IP pública del módem.`
       );
     if (isReachable(site) && +site.port === 51820)
       warnings.push(
@@ -446,12 +444,14 @@ export function validateLink(link) {
       );
   });
 
-  sites.forEach((site) =>
-    scanIssues(link, site).warnings.forEach((w) => warnings.push(`${site.name}: ${w}`))
-  );
-
   if (!link.usePsk)
-    warnings.push("Sin PSK: pierdes la capa extra de resistencia post-cuántica.");
+    warnings.push("Sin Preshared Key: pierdes la capa extra de resistencia post-cuántica.");
 
-  return { errors, warnings };
+  return {
+    errors: [...tunnelErrors, ...deviceErrors, ...keyErrors],
+    tunnelErrors,
+    deviceErrors,
+    keyErrors,
+    warnings,
+  };
 }
