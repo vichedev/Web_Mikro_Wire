@@ -388,7 +388,7 @@ function highlight(line) {
 
 // Terminal para copiar o marcar scripts. El portapapeles se limpia solo tras
 // copiar (los scripts de instalación llevan llaves privadas).
-export const Terminal = ({ code, title, tip, warning, onDownload, downloadName }) => {
+export const Terminal = ({ code, title, tip, warning, onDownload, downloadName, downloadExt = ".rsc" }) => {
   const { copied, failed, copy, clearAfterSeconds } = useSecretClipboard();
   const ref = useRef(null);
   const lines = code.split("\n");
@@ -425,7 +425,7 @@ export const Terminal = ({ code, title, tip, warning, onDownload, downloadName }
             title={downloadName}
             className="flex items-center gap-1.5 rounded-lg bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-white/70 transition hover:bg-white/10"
           >
-            <Download size={14} /> .rsc
+            <Download size={14} /> {downloadExt}
           </button>
         )}
         <button
